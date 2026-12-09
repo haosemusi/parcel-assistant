@@ -28,7 +28,7 @@ final class PlatformSession: ObservableObject {
         if p == .cainiao { return hasSession(.taobao) }
         guard let acc = AccountStore.shared.active(p) else { return false }
         switch p {
-        case .taobao, .jd, .pdd:
+        case .taobao, .jd, .pdd, .sfExpress:
             return hasSession(p)
         case .cainiao:
             return hasSession(.taobao)
@@ -48,17 +48,17 @@ final class PlatformSession: ObservableObject {
     }
 
     /// 登录成功：按平台身份合并到账号列表（同账号覆盖，不同账号新增）
-    func save(_ cookies: [HTTPCookie], for p: Platform) {
-        let keep = cookies.filter { c in
-            p.cookieDomains.contains { c.domain.hasSuffix($0) || c.domain.hasSuffix("." + $0) }
-        }
-        guard !keep.isEmpty else { return }
+    @discardableResult
+    func save(_ cookies: [HTTPCookie], for p: Platform) -> Bool {
+        let keep = cookies.filter { p.acceptsCookieDomain($0.domain) }
         let list = keep.map {
             StoredCookie(name: $0.name, value: $0.value, domain: $0.domain, path: $0.path, expires: $0.expiresDate)
         }
+        guard hasSessionCookie(list, for: p) else { return false }
         let ident = AccountStore.identity(p, cookies: list) ?? "default-\(Int(Date().timeIntervalSince1970))"
         let label = AccountStore.label(p, cookies: list) ?? p.title
         AccountStore.shared.upsert(Account(id: "\(p.rawValue):\(ident)", platform: p, label: label, cookies: list))
+        return true
     }
 
     /// 合并轮换下发的 cookie（_m_h5_tk）
@@ -77,10 +77,15 @@ final class PlatformSession: ObservableObject {
     }
 
     func hasSession(_ p: Platform) -> Bool {
-        let list = cookies(for: p)
-        guard !list.isEmpty else { return false }
-        return list.contains { c in
-            p.sessionCookies.contains(where: { c.name == $0 }) && !c.value.isEmpty
+        hasSessionCookie(cookies(for: p), for: p)
+    }
+
+    private func hasSessionCookie(_ cookies: [StoredCookie], for p: Platform) -> Bool {
+        let now = Date()
+        return cookies.contains { c in
+            p.acceptsCookieDomain(c.domain) && p.sessionCookies.contains(c.name)
+                && !c.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (c.expires ?? .distantFuture) > now
         }
     }
 

@@ -184,6 +184,7 @@ final class AccountStore: ObservableObject {
         case .taobao, .cainiao: return v("unb") ?? v("tracknick")
         case .jd: return v("pt_pin")?.removingPercentEncoding ?? v("pt_pin")
         case .pdd: return v("pdd_user_id") ?? v("api_uid") ?? v("PDDAccessToken")
+        case .sfExpress: return "web"
         default: return nil
         }
     }
@@ -200,6 +201,7 @@ final class AccountStore: ObservableObject {
             if let n = v("pt_pin")?.removingPercentEncoding, !n.isEmpty { return n }
         case .pdd:
             if let u = v("pdd_user_id"), u.count > 4 { return "拼多多 \(u.suffix(4))" }
+        case .sfExpress: return "官网账号"
         default: break
         }
         return nil

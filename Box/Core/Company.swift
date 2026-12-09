@@ -103,7 +103,7 @@ enum Courier {
 // MARK: - 平台
 
 enum Platform: String, CaseIterable, Identifiable, Codable {
-    case taobao, cainiao, jd, pdd, fengchao, mi, kdniao
+    case taobao, cainiao, jd, pdd, fengchao, sfExpress, mi, kdniao
 
     var id: String { rawValue }
 
@@ -114,6 +114,7 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return "京东"
         case .pdd: return "拼多多"
         case .fengchao: return "丰巢"
+        case .sfExpress: return "顺丰速运"
         case .mi: return "小米快递"
         case .kdniao: return "快递鸟"
         }
@@ -126,6 +127,7 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return "jd"
         case .pdd: return "pdd"
         case .fengchao: return "hive"
+        case .sfExpress: return "sf_white"
         case .mi: return "mi"
         case .kdniao: return "kdniao"
         }
@@ -138,6 +140,7 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return URL(string: "https://plogin.m.jd.com/login/login?appid=0&returnurl=https%3A%2F%2Fhome.m.jd.com%2FmyJd%2Fnewhome.action")
         case .pdd: return URL(string: "https://mobile.yangkeduo.com/login.html")
         case .fengchao: return URL(string: "https://consumer.fcbox.com")
+        case .sfExpress: return URL(string: "https://www.sf-express.com/chn/sc")
         case .mi: return URL(string: "https://account.xiaomi.com/pass/serviceLogin?sid=assistant&_locale=zh_CN&_uRegion=CN")
         case .kdniao: return URL(string: "https://biz.kdniao.com/login")
         }
@@ -150,9 +153,15 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return ["jd.com", "360buy.com"]
         case .pdd: return ["yangkeduo.com", "pinduoduo.com"]
         case .fengchao: return ["fcbox.com"]
+        case .sfExpress: return ["sf-express.com"]
         case .mi: return ["xiaomi.com", "mi.com"]
         case .kdniao: return ["kdniao.com"]
         }
+    }
+
+    func acceptsCookieDomain(_ domain: String) -> Bool {
+        let host = domain.lowercased()
+        return cookieDomains.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     /// 判定「真的登录了」的 cookie，而不是登录页下发的匿名 cookie
@@ -162,6 +171,7 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return ["pt_key", "pt_pin"]
         case .pdd: return ["pdd_user_id", "PDDAccessToken", "api_uid"]
         case .fengchao: return ["token", "Authorization"]
+        case .sfExpress: return ["loginUser"]
         case .mi: return ["passToken", "serviceToken"]
         case .kdniao: return ["kdniao_token", "token"]
         }
@@ -174,8 +184,17 @@ enum Platform: String, CaseIterable, Identifiable, Codable {
         case .jd: return "plogin 登录，取 pt_key"
         case .pdd: return "手机号登录页授权"
         case .fengchao: return "手机号 + 短信验证码"
+        case .sfExpress: return "官网手机号或扫码登录"
         case .mi: return "小米账号密码 / 短信登录"
         case .kdniao: return "使用自己的快递鸟账号"
+        }
+    }
+
+    /// 是否能从「全部同步」直接拉取或引导拉取包裹
+    var supportsParcelSync: Bool {
+        switch self {
+        case .sfExpress, .kdniao: return false
+        case .taobao, .cainiao, .jd, .pdd, .fengchao, .mi: return true
         }
     }
 }

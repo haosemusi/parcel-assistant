@@ -6,6 +6,7 @@ import WebKit
 struct WebLoginView: UIViewRepresentable {
     let url: URL
     let userAgent: String?
+    var cookies: [StoredCookie] = []
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -13,14 +14,31 @@ struct WebLoginView: UIViewRepresentable {
         let web = WKWebView(frame: .zero, configuration: config)
         web.allowsBackForwardNavigationGestures = true
         if let userAgent { web.customUserAgent = userAgent }
-        web.load(URLRequest(url: url))
+        guard !cookies.isEmpty else {
+            web.load(URLRequest(url: url))
+            return web
+        }
+        let group = DispatchGroup()
+        let store = config.websiteDataStore.httpCookieStore
+        for saved in cookies {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: saved.name, .value: saved.value, .domain: saved.domain, .path: saved.path,
+            ]
+            if let expires = saved.expires { properties[.expires] = expires }
+            guard let cookie = HTTPCookie(properties: properties) else { continue }
+            group.enter()
+            store.setCookie(cookie) { group.leave() }
+        }
+        group.notify(queue: .main) {
+            web.load(URLRequest(url: url))
+        }
         return web
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - Cookie 类平台登录（淘宝 / 菜鸟 / 京东 / 拼多多）
+// MARK: - Cookie 类平台登录
 
 struct PlatformLoginSheet: View {
     let platform: Platform
@@ -34,7 +52,13 @@ struct PlatformLoginSheet: View {
         NavigationView {
             ZStack(alignment: .top) {
                 if let url = platform.loginURL {
-                    WebLoginView(url: url, userAgent: ua)
+                    WebLoginView(
+                        url: url,
+                        userAgent: platform == .sfExpress ? nil : ua,
+                        cookies: platform == .sfExpress
+                            ? PlatformSession.shared.cookies(for: .sfExpress)
+                            : []
+                    )
                         .ignoresSafeArea(edges: .bottom)
                 } else {
                     EmptyBox(icon: "exclamationmark.triangle", title: "暂无登录页", subtitle: "该平台需要单独接入")
@@ -64,7 +88,9 @@ struct PlatformLoginSheet: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                Text("登录成功后点右上角「完成」，只保存该平台域名的 Cookie")
+                Text(platform == .sfExpress
+                     ? "在顺丰官网点「立即登录/注册」，登录后点右上角「完成」"
+                     : "登录成功后点右上角「完成」，只保存该平台域名的 Cookie")
                     .font(.system(size: 11))
                     .foregroundStyle(Palette.secondary)
                     .multilineTextAlignment(.center)
@@ -80,23 +106,15 @@ struct PlatformLoginSheet: View {
     private func harvest() {
         loading = true
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            let mine = cookies.filter { c in
-                platform.cookieDomains.contains { c.domain.hasSuffix($0) || c.domain.hasSuffix("." + $0) }
-            }
-            let hasSession = mine.contains { c in
-                platform.sessionCookies.contains(c.name) && !c.value.isEmpty
-            }
             DispatchQueue.main.async {
                 loading = false
-                if hasSession {
-                    PlatformSession.shared.save(mine, for: platform)
-                    if platform == .taobao { PlatformSession.shared.refreshAll() }
+                if PlatformSession.shared.save(cookies, for: platform) {
                     Haptic.success()
                     dismiss()
                 } else {
                     Haptic.warn()
                     withAnimation {
-                        message = mine.isEmpty ? "没拿到 Cookie，登录可能没完成" : "还没有真正的登录凭证，请重新登录"
+                        message = "尚未完成\(platform.title)网页登录，请登录后再点「完成」"
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                         withAnimation { message = nil }
@@ -129,10 +147,15 @@ struct PlatformAuthView: View {
     @State private var route: Route? = nil
     @State private var managing: Platform? = nil
     @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var session = PlatformSession.shared
     @State private var busy: Platform? = nil
     @State private var syncingAll = false
+    @State private var clearingSF = false
 
     private var accent: Color { Palette.accent(store.settings.accentName) }
+    private var hasSyncableAccess: Bool {
+        Platform.allCases.contains { $0.supportsParcelSync && authorized($0) }
+    }
 
     var body: some View {
         ZStack {
@@ -146,28 +169,30 @@ struct PlatformAuthView: View {
                         }
                     }
 
-                    SectionCard(title: "全部同步") {
-                        Button {
-                            Task {
-                                syncingAll = true
-                                let msg = await SyncService.shared.syncAll(store: store)
-                                syncingAll = false
-                                if !msg.isEmpty { store.toast = msg }
+                    if hasSyncableAccess {
+                        SectionCard(title: "全部同步") {
+                            Button {
+                                Task {
+                                    syncingAll = true
+                                    let msg = await SyncService.shared.syncAll(store: store)
+                                    syncingAll = false
+                                    if !msg.isEmpty { store.toast = msg }
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    if syncingAll { ProgressView().scaleEffect(0.8) }
+                                    Text(syncingAll ? "同步中…" : "立即同步所有平台")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(accent)
+                                    Spacer()
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(accent)
+                                }
                             }
-                        } label: {
-                            HStack(spacing: 10) {
-                                if syncingAll { ProgressView().scaleEffect(0.8) }
-                                Text(syncingAll ? "同步中…" : "立即同步所有平台")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(accent)
-                                Spacer()
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(accent)
-                            }
+                            .buttonStyle(.plain)
+                            .padding(.vertical, 6)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.vertical, 6)
                     }
 
                     SectionCard(title: "各平台怎么走") {
@@ -176,6 +201,7 @@ struct PlatformAuthView: View {
                             explain("京东", "网页登录后进「我的 → 全部订单」，解析订单卡片（已实现）")
                             explain("拼多多", "网页登录后拉订单页，解析 order_sn 卡片（已实现）")
                             explain("丰巢", "手机号 + 短信，RSA 签名换 token，查在柜件与取件码（已实现）")
+                            explain("顺丰速运", "在顺丰官网登录，可打开官网查件")
                             explain("小米", "扫码登录 → serviceLogin 换 serviceToken → AES 加密接口（已实现）")
                             explain("快递鸟", "填 EBusinessID + AppKey，8001 即时查询兜底（已实现）")
                         }
@@ -202,20 +228,25 @@ struct PlatformAuthView: View {
             set: { if !$0 { managing = nil } }
         ), titleVisibility: .visible) {
             if let p = managing {
-                let list = accountStore.accounts(p)
-                let current = accountStore.active(p)?.id
-                ForEach(list) { acc in
-                    Button(acc.id == current ? "✓ \(acc.label)" : "切换到 \(acc.label)") {
-                        accountStore.switchTo(acc.id, p)
-                        managing = nil
+                if p == .sfExpress {
+                    Button("打开顺丰官网") { route = .login(p); managing = nil }
+                    Button("解除授权", role: .destructive) { revoke(p); managing = nil }
+                } else {
+                    let list = accountStore.accounts(p)
+                    let current = accountStore.active(p)?.id
+                    ForEach(list) { acc in
+                        Button(acc.id == current ? "✓ \(acc.label)" : "切换到 \(acc.label)") {
+                            accountStore.switchTo(acc.id, p)
+                            managing = nil
+                        }
                     }
-                }
-                Button("添加账号") { route = loginRoute(p); managing = nil }
-                Button("同步") { sync(p); managing = nil }
-                if let cur = accountStore.active(p) {
-                    Button("移除当前账号", role: .destructive) {
-                        accountStore.remove(cur.id, p)
-                        managing = nil
+                    Button("添加账号") { route = loginRoute(p); managing = nil }
+                    Button("同步") { sync(p); managing = nil }
+                    if let cur = accountStore.active(p) {
+                        Button("移除当前账号", role: .destructive) {
+                            accountStore.remove(cur.id, p)
+                            managing = nil
+                        }
                     }
                 }
             }
@@ -235,14 +266,12 @@ struct PlatformAuthView: View {
 
     private func authorized(_ p: Platform) -> Bool {
         if p == .cainiao { return PlatformSession.shared.isAuthorized(.taobao) }
-        return PlatformSession.shared.isAuthorized(p)
+        return session.isAuthorized(p)
     }
 
     private func row(_ p: Platform) -> some View {
         HStack(spacing: 12) {
-            Image(p.asset)
-                .resizable().scaledToFit().frame(width: 34, height: 34)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            PlatformBadge(platform: p, size: 34)
                 .opacity(authorized(p) ? 1 : 0.55)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -273,7 +302,7 @@ struct PlatformAuthView: View {
             Spacer(minLength: 6)
 
             HStack(spacing: 8) {
-                if authorized(p) {
+                if p != .sfExpress, authorized(p) {
                     Button {
                         Haptic.tap()
                         sync(p)
@@ -289,18 +318,19 @@ struct PlatformAuthView: View {
                     .disabled(busy != nil)
                 }
                 if p != .cainiao {
-                Button {
-                    Haptic.tap()
-                    open(p)
-                } label: {
-                    Text(authorized(p) ? "管理" : "登录")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(authorized(p) ? Palette.secondary : .white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(authorized(p) ? Palette.field : accent))
-                }
-                .buttonStyle(.plain)
+                    Button {
+                        Haptic.tap()
+                        open(p)
+                    } label: {
+                        Text(authorized(p) ? "管理" : "登录")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(authorized(p) ? Palette.secondary : .white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(authorized(p) ? Palette.field : accent))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(p == .sfExpress && clearingSF)
                 } else if !authorized(p) {
                     Button {
                         Haptic.tap()
@@ -322,8 +352,9 @@ struct PlatformAuthView: View {
         .contextMenu {
             if authorized(p) {
                 Button("解除授权", systemImage: "xmark.circle", role: .destructive) {
-                    PlatformSession.shared.clear(p)
+                    revoke(p)
                 }
+                .disabled(p == .sfExpress && clearingSF)
             }
         }
     }
@@ -335,17 +366,12 @@ struct PlatformAuthView: View {
             return
         }
         guard !authorized(p) else { managing = p; return }
-        switch p {
-        case .taobao, .cainiao, .jd, .pdd: route = .login(p)
-        case .fengchao: route = .fengchao
-        case .mi: route = .xiaomi
-        case .kdniao: route = .kdniao
-        }
+        route = loginRoute(p)
     }
 
     private func loginRoute(_ p: Platform) -> Route {
         switch p {
-        case .taobao, .cainiao, .jd, .pdd: return .login(p)
+        case .taobao, .cainiao, .jd, .pdd, .sfExpress: return .login(p)
         case .fengchao: return .fengchao
         case .mi: return .xiaomi
         case .kdniao: return .kdniao
@@ -370,6 +396,25 @@ struct PlatformAuthView: View {
             }
         case .kdniao:
             route = .track
+        case .sfExpress:
+            return
+        }
+    }
+
+    private func revoke(_ p: Platform) {
+        guard p == .sfExpress else {
+            PlatformSession.shared.clear(p)
+            return
+        }
+        guard !clearingSF else { return }
+        clearingSF = true
+        Task {
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            for cookie in await cookieStore.allCookies() where p.acceptsCookieDomain(cookie.domain) {
+                await cookieStore.deleteCookie(cookie)
+            }
+            PlatformSession.shared.clear(p)
+            clearingSF = false
         }
     }
 

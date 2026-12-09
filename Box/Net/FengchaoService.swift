@@ -20,6 +20,7 @@ struct FcPick: Codable, Hashable {
 }
 
 struct FcBoxMeta: Codable, Hashable {
+    var accountId: String? = nil
     var cabinetCode: String
     var boxId: String
     var boxGlobalRow: String
@@ -32,7 +33,8 @@ struct FcBoxMeta: Codable, Hashable {
     var companyName: String
     var expressType: Int
 
-    init(_ p: FcPick) {
+    init(_ p: FcPick, accountId: String) {
+        self.accountId = accountId
         cabinetCode = p.cabinetCode
         boxId = p.boxId
         boxGlobalRow = p.boxGlobalRow
@@ -55,9 +57,8 @@ final class FengchaoService {
     private let op = "30b2718363204beeae98b7d03a75c3a4"
     private let K = (pending: "fc.pending", ip: "fc.clientip")
 
-    var account: Account? { AccountStore.shared.active(.fengchao) }
-    private var blob: [String: String] {
-        guard let a = account, let d = a.blob.data(using: .utf8),
+    private func info(for account: Account) -> [String: String] {
+        guard let d = account.blob.data(using: .utf8),
               let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return [:] }
         return o
     }
@@ -77,15 +78,10 @@ final class FengchaoService {
         }
     }
 
-    var token: String { account?.token ?? "" }
-    var mobile: String { blob["mobile"] ?? "" }
-    var isLoggedIn: Bool { !token.isEmpty }
-
-    func clear() {
-        AccountStore.shared.removeAll(.fengchao)
-        Keychain.remove(K.pending)
-        Keychain.remove(K.ip)
-        PlatformSession.shared.refreshAll()
+    private func invalidate(_ account: Account) {
+        let accounts = AccountStore.shared
+        guard accounts.accounts(.fengchao).contains(where: { $0.id == account.id && $0.token == account.token }) else { return }
+        accounts.remove(account.id, .fengchao)
     }
 
     private func ua(ip: String = "") -> String {
@@ -95,8 +91,22 @@ final class FengchaoService {
     private struct Resp {
         var status: Int
         var json: [String: Any]?
-        var text: String
         var headers: [AnyHashable: Any]
+        var code: Int? {
+            if let code = json?["code"] as? String { return Int(code) }
+            return (json?["code"] as? NSNumber)?.intValue
+        }
+        var unauthorized: Bool { status == 401 || code == 401 }
+        var isOK: Bool {
+            (200..<300).contains(status) && (code == 0 || code == 150_100_000 || (json?["success"] as? Bool) == true)
+        }
+        var message: String {
+            for key in ["msg", "message"] {
+                if let message = json?[key] as? String, !message.isEmpty { return message }
+            }
+            if let code { return "丰巢错误码 \(code)（HTTP \(status)）" }
+            return "HTTP \(status)"
+        }
         func header(_ name: String) -> String {
             for (k, v) in headers where String(describing: k).lowercased() == name.lowercased() {
                 return String(describing: v)
@@ -105,39 +115,28 @@ final class FengchaoService {
         }
     }
 
-    private func call(_ path: String, method: String = "GET", auth: String? = nil,
+    private func call(_ path: String, method: String = "GET", account: Account? = nil,
                       body: [String: Any]? = nil, extra: [String: String] = [:]) async throws -> Resp {
         guard let url = URL(string: base + path) else { throw Failure.message("丰巢地址异常") }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 20
-        req.setValue(ua(ip: Keychain.get(K.ip) ?? ""), forHTTPHeaderField: "User-Agent")
+        let ip = account.map { info(for: $0)["ip"] ?? "" } ?? Keychain.get(K.ip) ?? ""
+        req.setValue(ua(ip: ip), forHTTPHeaderField: "User-Agent")
         req.setValue("", forHTTPHeaderField: "FC_USER_FLAG")
         req.setValue("1", forHTTPHeaderField: "pinpoint-spanid")
         req.setValue("true", forHTTPHeaderField: "pinpoint-sampled")
         req.setValue("-1", forHTTPHeaderField: "pinpoint-pspanid")
         for (k, v) in extra where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
-        if let auth, !auth.isEmpty { req.setValue(auth, forHTTPHeaderField: "Authorization") }
+        if let account { req.setValue(account.token, forHTTPHeaderField: "Authorization") }
         if let body {
             req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
         let http = resp as? HTTPURLResponse
-        let text = String(data: data, encoding: .utf8) ?? ""
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        return Resp(status: http?.statusCode ?? 0, json: json, text: text, headers: http?.allHeaderFields ?? [:])
-    }
-
-    private func ok(_ j: [String: Any]?) -> Bool {
-        guard let j else { return false }
-        let code = (j["code"] as? NSNumber)?.intValue ?? -1
-        return code == 0 || code == 150_100_000 || (j["success"] as? Bool) == true
-    }
-
-    private func msg(_ j: [String: Any]?, _ status: Int) -> String {
-        let m = (j?["msg"] as? String) ?? (j?["message"] as? String) ?? ""
-        return m.isEmpty ? "HTTP \(status)" : m
+        return Resp(status: http?.statusCode ?? 0, json: json, headers: http?.allHeaderFields ?? [:])
     }
 
     // MARK: 发验证码
@@ -146,8 +145,8 @@ final class FengchaoService {
         let m = input.filter(\.isNumber)
         guard m.count == 11, m.hasPrefix("1") else { throw Failure.message("手机号格式不对") }
         let chk = try await call("/v1/account/secureCheckMobile?mobile=\(m)&type=11&opCode=\(op)&nationCode=86")
-        guard let d = chk.json?["data"] as? [String: Any] else {
-            throw Failure.message("丰巢接口无响应（\(chk.status)）")
+        guard chk.isOK, let d = chk.json?["data"] as? [String: Any] else {
+            throw Failure.message("丰巢发码检查失败：\(chk.message)")
         }
         if let slider = d["needSliderCode"] as? Bool, slider {
             throw Failure.message("丰巢要求滑块验证，请先在丰巢 App 登录一次")
@@ -179,7 +178,7 @@ final class FengchaoService {
 
         let res = try await call("/v1/account/secureSendCode?mobile=\(m)&type=11&opCode=\(op)&nationCode=86&sliderTicket=&sliderRandstr=&sign=\(encEsc)",
                                  method: "POST")
-        guard ok(res.json) else { throw Failure.message("发码失败：\(msg(res.json, res.status))") }
+        guard res.isOK else { throw Failure.message("发码失败：\(res.message)") }
 
         if let data = try? JSONEncoder().encode(Pending(pubKey: pubKey, ts: ts, ip: ip, rc: rc)),
            let raw = String(data: data, encoding: .utf8) {
@@ -206,12 +205,10 @@ final class FengchaoService {
         let res = try await call("/v1/account/secureLoginByPhone?mobile=\(m)&verifyCode=\(c)&channel=0&type=1&weiXinUser=&nationCode=86&opCode=\(op)&sign=\(encEsc)",
                                  method: "POST")
         let auth = res.header("Authorization")
-        guard !auth.isEmpty else { throw Failure.message("登录失败：\(msg(res.json, res.status))") }
+        guard res.isOK, !auth.isEmpty else { throw Failure.message("登录失败：\(res.message)") }
         let flag = res.header("FC_USER_FLAG")
         let uauth = res.header("FC_USER_AUTH")
-        var info = blob
-        info["mobile"] = m
-        info["ip"] = Keychain.get(K.ip) ?? info["ip"] ?? ""
+        var info = ["mobile": m, "ip": p.ip]
         if !flag.isEmpty { info["flag"] = flag }
         if !uauth.isEmpty { info["uauth"] = uauth }
         let json = (try? JSONSerialization.data(withJSONObject: info))
@@ -224,16 +221,13 @@ final class FengchaoService {
 
     // MARK: 在柜待取
 
-    func waitPick() async throws -> [FcPick] {
-        guard !token.isEmpty else { throw Failure.message("丰巢未授权") }
-        let res = try await call("/post/mobilePick/queryWaitPick?channelCode=ANDROID_FC_APP", auth: token)
-        if !ok(res.json) {
-            if res.status == 401 || ((res.json?["code"] as? NSNumber)?.intValue == 401) {
-                clear()
-                throw Failure.message("丰巢登录已失效，请重新授权")
-            }
-            throw Failure.message("丰巢查件失败：\(msg(res.json, res.status))")
+    func waitPick(account: Account) async throws -> [FcPick] {
+        let res = try await call("/post/mobilePick/queryWaitPick?channelCode=ANDROID_FC_APP", account: account)
+        if res.unauthorized {
+            invalidate(account)
+            throw Failure.message("丰巢登录已失效，请重新授权")
         }
+        guard res.isOK else { throw Failure.message("丰巢查件失败：\(res.message)") }
         var out: [FcPick] = []
         let data = res.json?["data"] as? [String: Any]
         let cabinets = data?["cabinets"] as? [[String: Any]] ?? []
@@ -269,21 +263,37 @@ final class FengchaoService {
 
     // MARK: 一键开柜
 
-    private var openedKey = ""
-    private var openedAt: Date = .distantPast
+    private var openingBoxes: Set<[String]> = []
 
-    func openBox(_ meta: FcBoxMeta) async throws {
-        guard !token.isEmpty else { throw Failure.message("丰巢未授权") }
+    func openBox(_ meta: FcBoxMeta, legacyAccountId: String?) async throws {
+        let accounts = AccountStore.shared.accounts(.fengchao)
+        guard !accounts.isEmpty else { throw Failure.message("请先在平台授权中登录丰巢") }
+        let account: Account?
+        if let accountId = meta.accountId ?? legacyAccountId {
+            account = accounts.first { $0.id == accountId }
+        } else {
+            // 旧版合并自其他平台的包裹没有保存丰巢账号。
+            guard !meta.clientMobile.isEmpty,
+                  let match = accounts.first(where: { info(for: $0)["mobile"] == meta.clientMobile }) else {
+                throw Failure.message("请先用收件账号同步丰巢在柜包裹")
+            }
+            account = match
+        }
+        guard let account, !account.token.isEmpty else {
+            throw Failure.message("请重新登录此包裹对应的丰巢账号")
+        }
         guard !meta.cabinetCode.isEmpty, !(meta.boxId.isEmpty && meta.code.isEmpty) else {
             throw Failure.message("缺少柜机信息，请先刷新丰巢")
         }
-        let key = [meta.cabinetCode, meta.boxId, meta.code, meta.expressId].joined(separator: "|")
-        if key == openedKey && Date().timeIntervalSince(openedAt) < 20 { return }
+        let key = [meta.cabinetCode, meta.boxId.isEmpty ? meta.code : meta.boxId]
+        guard openingBoxes.insert(key).inserted else { throw Failure.message("此柜门的开柜请求正在处理") }
+        defer { openingBoxes.remove(key) }
 
+        let info = info(for: account)
         let body: [String: Any] = [
             "cabinetCode": meta.cabinetCode,
             "channel": "APP-ANDRIOD",
-            "clientMobile": meta.clientMobile.isEmpty ? mobile : meta.clientMobile,
+            "clientMobile": meta.clientMobile.isEmpty ? (info["mobile"] ?? "") : meta.clientMobile,
             "cmdkType": "1",
             "expressId": meta.expressId,
             "localActivityId": "",
@@ -308,17 +318,14 @@ final class FengchaoService {
             "postId": meta.postId,
         ]
         var extra: [String: String] = [:]
-        let flag = blob["flag"] ?? ""
-        let uauth = blob["uauth"] ?? ""
-        if !flag.isEmpty { extra["FLAG"] = flag; extra["FC_USER_FLAG"] = flag }
-        if !uauth.isEmpty { extra["FC_USER_AUTH"] = uauth }
-        let res = try await call("/post/clientGet/openBox", method: "POST", auth: token, body: body, extra: extra)
-        if res.status == 401 || ((res.json?["code"] as? NSNumber)?.intValue == 401) {
-            clear()
+        extra["FLAG"] = info["flag"]
+        extra["FC_USER_FLAG"] = info["flag"]
+        extra["FC_USER_AUTH"] = info["uauth"]
+        let res = try await call("/post/clientGet/openBox", method: "POST", account: account, body: body, extra: extra)
+        if res.unauthorized {
+            invalidate(account)
             throw Failure.message("丰巢登录已失效，请重新授权")
         }
-        guard ok(res.json) else { throw Failure.message("丰巢开柜失败：\(msg(res.json, res.status))") }
-        openedKey = key
-        openedAt = Date()
+        guard res.isOK else { throw Failure.message("丰巢开柜失败：\(res.message)") }
     }
 }

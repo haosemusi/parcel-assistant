@@ -12,11 +12,16 @@ struct SettingsView: View {
     @State private var showTrack = false
     @State private var askClear = false
     @ObservedObject private var accountStore = AccountStore.shared
+    @ObservedObject private var session = PlatformSession.shared
 
     private var accent: Color { Palette.accent(store.settings.accentName) }
 
     private var authorizedCount: Int {
-        Platform.allCases.filter { PlatformSession.shared.isAuthorized($0) }.count
+        Platform.allCases.filter { session.isAuthorized($0) }.count
+    }
+
+    private var hasSyncableAccess: Bool {
+        Platform.allCases.contains { $0.supportsParcelSync && session.isAuthorized($0) }
     }
 
     var body: some View {
@@ -136,11 +141,7 @@ struct SettingsView: View {
             DividerLine()
             HStack(spacing: 6) {
                 ForEach(Platform.allCases) { p in
-                    Image(p.asset)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 22, height: 22)
-                        .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+                    PlatformBadge(platform: p, size: 22)
                         .opacity(PlatformSession.shared.isAuthorized(p) ? 1 : 0.32)
                 }
                 Spacer()
@@ -329,13 +330,16 @@ struct SettingsView: View {
                 }
             } label: {
                 RowLink(icon: "arrow.triangle.2.circlepath", iconColor: accent,
-                        title: "立即同步", subtitle: syncing ? "同步中…" : "按已授权平台拉取订单") {
+                        title: "立即同步",
+                        subtitle: syncing ? "同步中…" : (hasSyncableAccess ? "按已授权平台拉取订单" : "先连接支持同步的平台")) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Palette.tertiary)
                 }
             }
             .buttonStyle(.plain)
+            .disabled(syncing || !hasSyncableAccess)
+            .opacity(hasSyncableAccess ? 1 : 0.55)
 
             DividerLine()
 

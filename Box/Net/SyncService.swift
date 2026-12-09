@@ -9,9 +9,14 @@ final class SyncService {
 
     func syncAll(store: Store) async -> String {
         let session = PlatformSession.shared
-        let usable = Platform.allCases.filter { session.isAuthorized($0) }
-        guard !usable.isEmpty else {
+        let authorized = Platform.allCases.filter { session.isAuthorized($0) }
+        guard !authorized.isEmpty else {
             return "还没有授权平台，去「设置 → 平台授权」登录一次"
+        }
+        let syncable = authorized.filter(\.supportsParcelSync)
+        guard !syncable.isEmpty else {
+            let names = authorized.map(\.title).joined(separator: "、")
+            return "\(names)暂不支持自动同步，可前往对应平台查看"
         }
 
         var parts: [String] = []
@@ -41,7 +46,7 @@ final class SyncService {
             store.lastSync = Date()
             store.save()
         }
-        return parts.isEmpty ? "没有可同步的平台" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "暂时没有拿到同步结果" : parts.joined(separator: " · ")
     }
 
     // MARK: - 菜鸟
@@ -299,23 +304,39 @@ final class SyncService {
     // MARK: - 丰巢
 
     func syncFengchao(store: Store) async -> String {
+        guard let account = AccountStore.shared.active(.fengchao), !account.token.isEmpty else {
+            return "丰巢：请先授权"
+        }
         do {
-            let list = try await FengchaoService.shared.waitPick()
+            let list = try await FengchaoService.shared.waitPick(account: account)
             var added = 0
             for pick in list {
-                if let i = store.parcels.firstIndex(where: {
-                    (!pick.expressId.isEmpty && $0.mailNo == pick.expressId) || (!pick.code.isEmpty && $0.code == pick.code)
-                }) {
-                    store.parcels[i].code = pick.code
+                let box = FcBoxMeta(pick, accountId: account.id)
+                let candidates = store.parcels.indices.filter { i in
+                    let parcel = store.parcels[i]
+                    let owner = parcel.fcBox?.accountId ?? (parcel.source == Platform.fengchao.rawValue ? parcel.accountId : nil)
+                    return owner == nil || owner == account.id
+                }
+                let byMail = candidates.first { i in
+                    !pick.expressId.isEmpty && store.parcels[i].mailNo == pick.expressId
+                }
+                let byCode = candidates.first { i in
+                    let parcel = store.parcels[i]
+                    guard !pick.code.isEmpty, parcel.code == pick.code else { return false }
+                    if !pick.expressId.isEmpty, let mailNo = parcel.mailNo, !mailNo.isEmpty { return false }
+                    return parcel.fcBox == nil || parcel.fcBox?.cabinetCode == pick.cabinetCode
+                }
+                if let i = byMail ?? byCode {
+                    if !pick.code.isEmpty { store.parcels[i].code = pick.code }
                     store.parcels[i].station = pick.cabinetCode.isEmpty ? store.parcels[i].station : pick.cabinetCode
-                    store.parcels[i].fcBox = FcBoxMeta(pick)
+                    store.parcels[i].fcBox = box
                     store.parcels[i].status = .awaiting
                     if store.parcels[i].arrivedAt == nil { store.parcels[i].arrivedAt = Date() }
                     continue
                 }
                 var p = Parcel()
-                p.accountId = AccountStore.shared.active(.fengchao)?.id
-                p.accountLabel = AccountStore.shared.active(.fengchao)?.label
+                p.accountId = account.id
+                p.accountLabel = account.label
                 p.mailNo = pick.expressId.isEmpty ? nil : pick.expressId
                 p.code = pick.code
                 p.companyCode = Courier.code(fromName: pick.companyName.isEmpty ? "丰巢" : pick.companyName)
@@ -325,7 +346,7 @@ final class SyncService {
                 p.status = .awaiting
                 p.source = Platform.fengchao.rawValue
                 p.arrivedAt = Date()
-                p.fcBox = FcBoxMeta(pick)
+                p.fcBox = box
                 if !pick.sendTm.isEmpty {
                     p.track = [TrackNode(time: pick.sendTm, text: "存放至丰巢柜 \(pick.cabinetCode) \(pick.location)")]
                 }

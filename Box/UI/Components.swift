@@ -76,6 +76,7 @@ struct PlatformBadge: View {
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
+            .background(platform == .sfExpress ? Color.black : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
     }
 }

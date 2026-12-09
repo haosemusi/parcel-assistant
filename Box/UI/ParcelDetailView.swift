@@ -7,6 +7,7 @@ struct ParcelDetailView: View {
     @State private var copied = false
     @State private var opening = false
     @State private var askOpen = false
+    @State private var openMessage: String?
 
     private var parcel: Parcel? { store.parcels.first { $0.id == parcelID } }
     private var accent: Color { Palette.accent(store.settings.accentName) }
@@ -233,13 +234,14 @@ struct ParcelDetailView: View {
     private func actionBar(_ p: Parcel) -> some View {
         VStack(spacing: 10) {
             if let box = p.fcBox, p.isAwaiting {
+                let title = box.location.isEmpty ? "一键开柜" : "一键开柜（\(box.location)）"
                 Button {
                     askOpen = true
                 } label: {
                     HStack(spacing: 6) {
                         if opening { ProgressView().tint(.white) }
                         Image(systemName: "lock.open.fill").font(.system(size: 14, weight: .semibold))
-                        Text(opening ? "正在开柜…" : "一键开柜（(box.location)）")
+                        Text(opening ? "正在开柜…" : title)
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -250,11 +252,22 @@ struct ParcelDetailView: View {
                 .buttonStyle(PressableStyle())
                 .disabled(opening)
                 .alert("确认开启丰巢柜门？", isPresented: $askOpen) {
-                    Button("开柜", role: .destructive) { Task { await openBox(box) } }
+                    Button("开柜", role: .destructive) { Task { await openBox(p) } }
                     Button("取消", role: .cancel) {}
                 } message: {
                     Text("\(box.cabinetCode) · \(box.location) · 取件码 \(box.code)")
                 }
+                if let openMessage {
+                    Text(openMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if p.isAwaiting && (p.source == Platform.fengchao.rawValue || p.companyName == "丰巢" || p.station.contains("丰巢")) {
+                Text("一键开柜需要柜机信息，请在「设置 → 平台授权」登录丰巢并同步。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Palette.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 10) {
             if p.isAwaiting || p.isTransit {
@@ -290,16 +303,19 @@ struct ParcelDetailView: View {
         }
     }
 
-    private func openBox(_ box: FcBoxMeta) async {
+    private func openBox(_ parcel: Parcel) async {
+        guard let box = parcel.fcBox, !opening else { return }
         opening = true
+        openMessage = nil
         defer { opening = false }
         do {
-            try await FengchaoService.shared.openBox(box)
+            let legacyAccountId = parcel.source == Platform.fengchao.rawValue ? parcel.accountId : nil
+            try await FengchaoService.shared.openBox(box, legacyAccountId: legacyAccountId)
             Haptic.success()
-            store.toast = "柜门已打开"
+            openMessage = "丰巢已接受开柜请求，请查看柜门。"
         } catch {
             Haptic.warn()
-            store.toast = (error as? LocalizedError)?.errorDescription ?? "开柜失败"
+            openMessage = (error as? FengchaoService.Failure)?.errorDescription ?? "丰巢开柜失败：\(ErrText.short(error))"
         }
     }
 }
